@@ -48,10 +48,58 @@ export default {
       }
 
       if (path === '/api/v1/meta/search') {
-        const q = url.searchParams.get('q');
-        if (!q) return json({ error: 'Missing query parameter: q' }, 400);
-        const results = await anilist.search(q);
-        return json({ results, meta: 'anilist' });
+  const q = url.searchParams.get('q');
+
+  if (!q) {
+    return json({ error: 'Missing query parameter: q' }, 400);
+  }
+
+  const response = await fetch('https://graphql.anilist.co', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json',
+      'User-Agent': 'AnimeLibrary/1.0'
+    },
+    body: JSON.stringify({
+      query: `
+        query ($search: String) {
+          Page(perPage: 10) {
+            media(search: $search, type: ANIME) {
+              id
+              title {
+                romaji
+                english
+                native
+              }
+              coverImage {
+                large
+              }
+              episodes
+              format
+              averageScore
+            }
+          }
+        }
+      `,
+      variables: { search: q }
+    })
+  });
+
+  const data = await response.json();
+
+  if (!response.ok) {
+    return json({
+      error: 'AniList request failed',
+      status: response.status,
+      details: data
+    }, response.status);
+  }
+
+  return json({
+    results: data.data?.Page?.media || [],
+    meta: 'anilist'
+  });
       }
 
       return json({ error: 'Route not found' }, 404);
