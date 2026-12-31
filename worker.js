@@ -6,7 +6,22 @@ import {
   MangadexProvider,
 } from 'anime-sdk';
 
-const http = new HttpClient({ timeoutMs: 15000 });
+// ==========================================
+// HTTP CLIENT
+// ==========================================
+
+const http = new HttpClient({
+  timeoutMs: 15000,
+
+  // Use the native Fetch API in Cloudflare Workers
+  transport: {
+    fetch: (url, init) => fetch(url, init),
+  },
+});
+
+// ==========================================
+// PROVIDERS
+// ==========================================
 
 const providers = {
   allmanga: new AllmangaProvider(http),
@@ -14,76 +29,224 @@ const providers = {
   mangadex: new MangadexProvider(http),
 };
 
-const json = (data, status = 200) =>
-  new Response(JSON.stringify(data), {
+// ==========================================
+// RESPONSE HELPERS
+// ==========================================
+
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+};
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
     status,
     headers: {
-      'content-type': 'application/json; charset=utf-8',
-      'access-control-allow-origin': '*',
-      'access-control-allow-methods': 'GET, OPTIONS',
-      'access-control-allow-headers': 'Content-Type',
+      ...corsHeaders,
+      'Content-Type': 'application/json; charset=utf-8',
     },
   });
+}
+
+function getProvider(name) {
+  const providerName = (name || 'allmanga').toLowerCase();
+  const provider = providers[providerName];
+
+  if (!provider) {
+    throw new Error(
+      'Unknown provider: ' + providerName +
+      '. Available: ' + Object.keys(providers).join(', ')
+    );
+  }
+
+  return {
+    name: providerName,
+    provider,
+  };
+}
+
+// ==========================================
+// MAIN WORKER
+// ==========================================
 
 export default {
   async fetch(request) {
     const url = new URL(request.url);
     const path = url.pathname;
 
+    // CORS preflight
     if (request.method === 'OPTIONS') {
-      return json({});
+      return new Response(null, {
+        status: 204,
+        headers: corsHeaders,
+      });
+    }
+
+    if (request.method !== 'GET') {
+      return json({
+        success: false,
+        error: 'Method not allowed',
+      }, 405);
     }
 
     try {
-      // Health check
+
+      // ======================================
+      // HEALTH CHECK
+      // ======================================
+
       if (path === '/' || path === '/health') {
         return json({
+          success: true,
           status: 'ok',
           runtime: 'cloudflare-workers',
           service: 'Blitz Anime API',
+          version: '2.0.0',
+          providers: Object.keys(providers),
+          endpoints: [
+            '/api/v1/search',
+            '/api/v1/content',
+            '/api/v1/stream',
+            '/api/v1/meta/search',
+          ],
         });
       }
 
-      // Search anime
+      // ======================================
+      // SEARCH ANIME
+      // ======================================
+
       if (path === '/api/v1/search') {
         const q = url.searchParams.get('q')?.trim();
-
-        const provider = (
-          url.searchParams.get('provider') || 'allmanga'
-        ).toLowerCase();
+        const providerName =
+          url.searchParams.get('provider') || 'allmanga';
 
         if (!q) {
           return json({
+            success: false,
             error: 'Missing query parameter: q',
           }, 400);
         }
 
-        const p = providers[provider];
+        const { provider } = getProvider(providerName);
 
-        if (!p) {
-          return json({
-            error: 'Unknown provider',
-            available: Object.keys(providers),
-          }, 400);
-        }
-
-        const results = await p.search(q);
+        const results = await provider.search(q);
 
         return json({
           success: true,
           query: q,
-          provider,
-          count: Array.isArray(results) ? results.length : null,
-          results,
+          provider: providerName.toLowerCase(),
+          count: Array.isArray(results) ? results.length : 0,
+          results: Array.isArray(results) ? results : [],
         });
       }
 
-      // AniList metadata search
+      // ======================================
+      // FETCH EPISODES
+      // ======================================
+
+      if (path === '/api/v1/content') {
+        const mediaId = url.searchParams.get('mediaId')?.trim();
+
+        const providerName =
+          url.searchParams.get('provider') || 'allmanga';
+
+        if (!mediaId) {
+          return json({
+            success: false,
+            error: 'Missing parameter: mediaId',
+          }, 400);
+        }
+
+        const { provider } = getProvider(providerName);
+
+        const episodes =
+          await provider.fetchContentUnits(mediaId);
+
+        return json({
+          success: true,
+          mediaId,
+          provider: providerName.toLowerCase(),
+          count: Array.isArray(episodes) ? episodes.length : 0,
+          episodes: Array.isArray(episodes) ? episodes : [],
+        });
+      }
+
+      // ======================================
+      // RESOLVE VIDEO STREAM
+      // ======================================
+
+      if (path === '/api/v1/stream') {
+        const unitId = url.searchParams.get('unitId')?.trim();
+
+        const providerName =
+          url.searchParams.get('provider') || 'allmanga';
+
+        const language =
+          (url.searchParams.get('lang') || 'sub').toLowerCase();
+
+        if (!unitId) {
+          return json({
+            success: false,
+            error: 'Missing parameter: unitId',
+          }, 400);
+        }
+
+        if (!['sub', 'dub', 'raw'].includes(language)) {
+          return json({
+            success: false,
+            error: 'Invalid language',
+            available: ['sub', 'dub', 'raw'],
+          }, 400);
+        }
+
+        const { provider } = getProvider(providerName);
+
+        const result =
+          await provider.resolveStream(unitId, language);
+
+        if (!result || result.type !== 'video') {
+          return json({
+            success: false,
+            error: 'No video stream available',
+            type: result?.type || null,
+          }, 404);
+        }
+
+        const streams = Array.isArray(result.streams)
+          ? result.streams
+          : [];
+
+        if (!streams.length) {
+          return json({
+            success: false,
+            error: 'Provider returned no streams',
+          }, 404);
+        }
+
+        // Keep the response shape expected by the Android app.
+        return json({
+          success: true,
+          provider: providerName.toLowerCase(),
+          language,
+          stream: {
+            type: 'video',
+            streams,
+          },
+        });
+      }
+
+      // ======================================
+      // ANILIST METADATA SEARCH
+      // ======================================
+
       if (path === '/api/v1/meta/search') {
         const q = url.searchParams.get('q')?.trim();
 
         if (!q) {
           return json({
+            success: false,
             error: 'Missing query parameter: q',
           }, 400);
         }
@@ -118,7 +281,9 @@ export default {
                   }
                 }
               `,
-              variables: { search: q },
+              variables: {
+                search: q,
+              },
             }),
           }
         );
@@ -127,10 +292,19 @@ export default {
 
         if (!response.ok) {
           return json({
+            success: false,
             error: 'AniList request failed',
             status: response.status,
             details: data,
           }, response.status);
+        }
+
+        if (data.errors) {
+          return json({
+            success: false,
+            error: 'AniList GraphQL error',
+            details: data.errors,
+          }, 502);
         }
 
         return json({
@@ -140,16 +314,23 @@ export default {
         });
       }
 
+      // ======================================
+      // UNKNOWN ROUTE
+      // ======================================
+
       return json({
+        success: false,
         error: 'Route not found',
         path,
       }, 404);
 
     } catch (err) {
+
       return json({
         success: false,
         error: err?.message || String(err),
       }, 500);
+
     }
   },
 };
